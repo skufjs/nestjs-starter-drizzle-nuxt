@@ -1,0 +1,27 @@
+# Git, IDE, документация
+.git
+.gitignore
+.idea/
+.vscode/
+*.md
+
+# Docker
+docker/
+.dockerignore
+
+# Переменные окружения (секреты!)
+.env
+.env.*
+
+# Собирается и устанавливается внутри образа
+node_modules/
+.nuxt/
+.output/
+.nitro/
+.cache/
+.data/
+dist/
+
+# Логи и OS
+*.log
+.DS_Store

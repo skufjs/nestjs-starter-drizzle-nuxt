@@ -1,0 +1,149 @@
+# Production. На сервере (Dokploy) используется только этот файл.
+# container_name не задан: так на одном сервере уживаются несколько окружений,
+# а worker можно запустить в нескольких копиях.
+
+x-nestjs-env: &nestjs-env
+  NODE_ENV: production
+  PORT: 3000
+
+  DB_HOST: ${DB_HOST:?}
+  DB_PORT: ${DB_PORT:-5432}
+  DB_DATABASE: ${DB_DATABASE:?}
+  DB_USERNAME: ${DB_USERNAME:?}
+  DB_PASSWORD: ${DB_PASSWORD:?}
+
+  REDIS_HOST: ${REDIS_HOST:?}
+  REDIS_PORT: ${REDIS_PORT:-6379}
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+
+services:
+  # Сайт на Nuxt — единственный сервис, на который указывает домен
+  nestjs-web-drizzle-nuxt:
+    build:
+      context: ./web
+      dockerfile: docker/node.Dockerfile
+      target: production
+    image: nestjs-drizzle-nuxt-web:latest
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    environment:
+      # Читается при запуске: адрес API можно поменять без пересборки образа
+      NUXT_API_URL: ${NUXT_API_URL:-http://nestjs-app-drizzle-nuxt:3000}
+    networks:
+      - nestjs-drizzle-nuxt-network
+    depends_on:
+      nestjs-app-drizzle-nuxt:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # Приложение NestJS
+  nestjs-app-drizzle-nuxt:
+    build:
+      context: ./api
+      dockerfile: docker/node.Dockerfile
+      target: production
+    image: nestjs-drizzle-nuxt:latest
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      <<: *nestjs-env
+    networks:
+      - nestjs-drizzle-nuxt-network
+    depends_on:
+      nestjs-migrate-drizzle-nuxt:
+        condition: service_completed_successfully
+      nestjs-redis-drizzle-nuxt:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/ready').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # Worker — задачи из очереди и расписание
+  nestjs-worker-drizzle-nuxt:
+    image: nestjs-drizzle-nuxt:latest
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    # Должно быть больше самой долгой задачи: иначе она прервётся на середине
+    stop_grace_period: 60s
+    environment:
+      <<: *nestjs-env
+    command: [ "node", "dist/worker.js" ]
+    networks:
+      - nestjs-drizzle-nuxt-network
+    depends_on:
+      nestjs-app-drizzle-nuxt:
+        condition: service_healthy
+
+  # Миграции — выполняются один раз перед запуском новой версии и завершаются
+  nestjs-migrate-drizzle-nuxt:
+    image: nestjs-drizzle-nuxt:latest
+    pull_policy: never
+    init: true
+    restart: "no"
+    environment:
+      <<: *nestjs-env
+    command: [ "node", "scripts/migrate.mjs" ]
+    networks:
+      - nestjs-drizzle-nuxt-network
+    depends_on:
+      nestjs-postgres-drizzle-nuxt:
+        condition: service_healthy
+
+  # База данных PostgreSQL
+  nestjs-postgres-drizzle-nuxt:
+    image: postgres:18.7-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_DATABASE}
+      POSTGRES_USER: ${DB_USERNAME}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    volumes:
+      - postgres-data-prod:/var/lib/postgresql
+    networks:
+      - nestjs-drizzle-nuxt-network
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U $$POSTGRES_USER -d $$POSTGRES_DB" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # Redis — очередь задач BullMQ
+  nestjs-redis-drizzle-nuxt:
+    image: redis:8.12.2-alpine
+    restart: unless-stopped
+    command: [ "redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction", "--requirepass", "${REDIS_PASSWORD}" ]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    volumes:
+      - redis-data-prod:/data
+    networks:
+      - nestjs-drizzle-nuxt-network
+    healthcheck:
+      test: [ "CMD-SHELL", "redis-cli ping | grep -q PONG" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  postgres-data-prod:
+  redis-data-prod:
+
+networks:
+  nestjs-drizzle-nuxt-network:
+    driver: bridge
